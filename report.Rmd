@@ -1,0 +1,504 @@
+---
+title: "Submission"
+author: "Finn de Lange"
+date: "2025-09-05"
+output: html_document
+---
+
+```{r setup, include=FALSE, message=FALSE, warning=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r }
+library(fpp3)
+library(tidyverse)
+library(vegan)
+```
+
+```{r}
+rainfall_data <- read_csv("daily-rainfall-at-30-sites-state-1960-2022.csv")
+
+rainfall_data <- rainfall_data %>%
+  select(-rainfall_u)
+
+rainfall_yearly_region <- rainfall_data %>%
+  mutate(region = str_extract(site, "\\(([^)]+)\\)")) %>%
+  mutate(region = str_remove_all(region, "[()]")) %>%
+  
+  group_by(region, year = year(date)) %>%
+  summarise(
+    total_rain = sum(rainfall, na.rm = TRUE),
+    lon = mean(lon, na.rm = TRUE),   
+    .groups = "drop"
+  ) %>%
+  mutate(year = year - 2000)
+```
+
+# Rainfall
+
+In the rainfall data, the rainfall_u column (unit) is all in mm, so this column is redundant and has been removed.
+
+By plotting the time series behaviours over the sites we can develop some intuition.
+
+```{r}
+
+rainfall_data <- rainfall_data %>%
+  mutate(date = as.Date(date)) 
+
+rainfall_summary <- rainfall_data %>%
+  group_by(site, date) %>%
+  summarise(
+    daily_rainfall = sum(rainfall, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+rainfall_data %>%
+  group_by(site, year = lubridate::year(date)) %>%
+  summarise(mean_rain = mean(rainfall, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = mean_rain, colour = site)) +
+  geom_line(show.legend = FALSE) +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  facet_wrap(~site, scales = "free_y") +
+  labs(
+    title = "Annual Mean Rainfall by Site with Trend Lines",
+    x = "Year",
+    y = "Mean Rainfall (mm)"
+  ) +
+  theme_minimal()
+
+
+
+```
+
+```{r}
+ts_data <- as_tsibble(rainfall_yearly_region, index = year, key = region)
+
+model <- ts_data %>%
+  model(STL(total_rain, robust = TRUE))
+
+model %>%
+  components() %>%
+  autoplot()
+```
+
+Immediately, we can see that most sites apear to have some fairly unique appearing gradients, with some more dramatic than others. I have let the y axis vary over the range, as otherwise some of the more varied sites such as Milford Sound warp the axes too much.
+
+Let's further develop a theory by considering the wettest and driest regions.
+
+```{r}
+rainfall_summary %>%
+  group_by(site) %>%
+  summarise(mean_rainfall = mean(daily_rainfall)) %>%
+  arrange(mean_rainfall) %>%
+  tail(5)
+
+rainfall_summary %>%
+  group_by(site) %>%
+  summarise(mean_rainfall = mean(daily_rainfall)) %>%
+  arrange(mean_rainfall) %>%
+  head(5)
+```
+
+The wettest regions seem to be spread over a fair chunk of New Zealand, while the driest locations form almost a perfect line down the east coast of the south island. Given the Southern Alps separate the east and west coasts, it is common that wet weather from the west releases most of it's water before crossing the alps, leading to the drier Canterbury region observed, as well as the two wetter sites on the West Coast.
+
+I would like to model this, and ultimately chose a very basic linear model. This is because we are modelling a continuous variable, and my expectation would be that the rainfall is normally distributed about some value. *However*, this does mean that the model may predict negative values in some cases, a consideration to be wary of.
+
+One significant problem is that on a daily scale, we face a high level of zero inflation, with over half the data being zeroes.
+
+```{r}
+hist(rainfall_data$rainfall)
+```
+
+This is most likely due to daily flucation. One way to "control" this is to decrease our granularity. Since we are mostly interested in long term behaviours, and seasonal effects are well documented, I chose to agglomerate the data into an annual time frame.
+
+I also chose to centre my data on the year 2000 for ease of reading. A log link function was used to constrain increasing variation.
+
+```{r}
+rainfall_yearly <- rainfall_data %>%
+  group_by(site, year = year(date)) %>%
+  summarise(total_rain = sum(rainfall, na.rm = TRUE), .groups = "drop") %>%
+  mutate(
+    year = year-2000
+  )
+
+yearly_model <- lm(log(total_rain) ~ year * site, data = rainfall_yearly)
+plot(yearly_model, which = 1)
+summary(yearly_model)
+```
+
+We see that the resultant model decribes a high level of variation in the data, and that it quite clearly finds differences in many of the sites across New Zealand when compared to Auckland as a baseline. For interpretation, please refer to the exponentiated table below, where the values represent multiplicative differences. This table represents the rate at which rainfall is increasing at each site, compared to Auckland.
+
+```{r}
+exp(confint(yearly_model) - 1)[32:nrow(confint(yearly_model)), ]
+```
+
+Also provided is the difference in baseline by region below.
+```{r}
+exp(confint(yearly_model))[3:31, ]
+```
+
+We can also group this data on a regional level to investigate effects over a broader area.
+
+```{r}
+yearly_model_region <- lm(log(total_rain) ~ year * region, data = rainfall_yearly_region)
+
+summary(yearly_model_region)
+
+plot(yearly_model_region, which = 1)
+```
+
+We see once again that many of the regions in 2000 receieved a very different volume of rain to Auckland, but for regional differences it appears as though only the Manawatu-Whanganui, Nelson and Southland regions have a significantly different rate at which their rainfall is increasing.
+
+Additionally, this model accounted for even more variation, at 94.4%. Refer to the output below to find the estimates of each effect.
+
+```{r}
+exp(coef(yearly_model_region))
+```
+
+From this output, we expected Auckland to have 2125mm rainfall in 2000, which from a quick Google search is a bit off, but ignoring this, we can see that that for each year increase, we expect Auckland's annual rainfall to be 99.8% of what it was the previous year, while a region such as Nelson we expect to have had 43% of Auckland's rainfall in 2000, and increase by 1.337% per year.
+
+In summary, there are regional differences in some parts of the country, and even differences between sites within these regions, especially the large ones, unsurprisingly.
+
+
+# Temperature
+
+```{r}
+temp1 <- read_csv("daily-temperature-for-30-sites-to-2022-part1.csv")
+temp2 <- read_csv("daily-temperature-for-30-sites-to-2022-part2.csv")
+temp3 <- read_csv("daily-temperature-for-30-sites-to-2022-part3.csv")
+
+temperature_data <- rbind(temp1, temp2, temp3)
+```
+
+We once again seek to visualise the behaviour before we begin. However, unlike rainfall, the temperature data has the minimum, average, and maximum temperature of each day at each site.
+
+```{r}
+temperature_data <- temperature_data %>%
+  mutate(date = as.Date(date)) 
+
+temperature_summary <- temperature_data %>%
+  group_by(site, date) %>%
+  filter(statistic == "Average") %>%
+  summarise(
+    daily_temperature = mean(temperature, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+temperature_yearly_region <- temperature_data %>%
+  mutate(region = str_extract(site, "\\(([^)]+)\\)")) %>%
+  mutate(region = str_remove_all(region, "[()]")) %>%
+  
+  group_by(region, year = year(date)) %>%
+  summarise(
+    avg_temp = mean(temperature, na.rm = TRUE),
+    lon = mean(lon, na.rm = TRUE),   
+    .groups = "drop"
+  )
+
+temperature_data %>%
+  group_by(site, year = lubridate::year(date)) %>%
+  summarise(mean_temperature = mean(temperature, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = mean_temperature, colour = site)) +
+  geom_line(show.legend = FALSE) +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  facet_wrap(~site, scales = "free_y") +
+  labs(
+    title = "Annual Average Mean Temperature by Site with Trend Lines",
+    x = "Year",
+    y = "Mean Rainfall (mm)"
+  ) +
+  theme_minimal()
+
+temperature_data %>%
+  group_by(site, year = lubridate::year(date)) %>%
+  summarise(minimum_temperature = min(temperature, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = minimum_temperature, colour = site)) +
+  geom_line(show.legend = FALSE) +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  facet_wrap(~site, scales = "free_y") +
+  labs(
+    title = "Annual Minimum Temperature by Site with Trend Lines",
+    x = "Year",
+    y = "Mean Rainfall (mm)"
+  ) +
+  theme_minimal()
+
+temperature_data %>%
+  group_by(site, year = lubridate::year(date)) %>%
+  summarise(maximum_temperature = max(temperature, na.rm = TRUE), .groups = "drop") %>%
+  ggplot(aes(x = year, y = maximum_temperature, colour = site)) +
+  geom_line(show.legend = FALSE) +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  facet_wrap(~site, scales = "free_y") +
+  labs(
+    title = "Annual Maximum Temperature by Site with Trend Lines",
+    x = "Year",
+    y = "Mean Rainfall (mm)"
+  ) +
+  theme_minimal()
+```
+
+We observe several strong trends across these statistics, with all average temperatures on the rise, and most maximum/minimum as well, with a few exceptions such as the minimum for Rotorua decreasing over time.
+
+```{r}
+ts_data <- temperature_yearly_region %>%
+  as_tsibble(index = year, key = region) %>%
+  fill_gaps() %>%
+  group_by(region) %>%
+  mutate(avg_temp = zoo::na.approx(avg_temp, na.rm = FALSE)) %>%
+  ungroup()
+
+model <- ts_data %>%
+  model(STL(avg_temp, robust = TRUE))
+
+model %>%
+  components() %>%
+  autoplot()
+```
+
+The STL decomposition plot largely confirms the behaviour of an increasing average temperature across regions.
+
+Let us now repeat a similar modelling process to the rainfall prior.
+
+```{r}
+temperature_yearly <- temperature_data %>%
+  group_by(site, year = year(date)) %>%
+  summarise(average_temperature= mean(temperature, na.rm = TRUE), .groups = "drop")
+
+centered_temperature <- temperature_yearly %>%
+  mutate(
+    year = year - 2000
+  )
+
+yearly_model_centred <- lm(average_temperature ~ year * site, data = centered_temperature)
+
+summary(yearly_model_centred) 
+```
+
+Similar to the rainfall model, we see that the there are significant differences in the baseline temperature of each site compared to Auckland, but that only a handful of sites were different in their long term behaviour,but also that every site with a significant different is increasing in temperature at a slower rate than Auckland.
+
+We once again see that this model is fitting a fairly high level of variation, but not high enough to be concerned about over-fitting.
+
+Let us now consider models for the maximum and minimum temperatures.
+
+```{r}
+temperature_yearly_min <- temperature_data %>%
+  group_by(site, year = year(date)) %>%
+  summarise(min_temperature= min(temperature, na.rm = TRUE), .groups = "drop")
+
+centered_temperature_min <- temperature_yearly_min %>%
+  mutate(
+    year = year - 2000
+  )
+
+yearly_model_centred_min <- lm(min_temperature ~ year * site, data = centered_temperature_min)
+
+summary(yearly_model_centred_min)
+```
+
+
+
+```{r}
+temperature_yearly_max <- temperature_data %>%
+  group_by(site, year = year(date)) %>%
+  summarise(max_temperature= max(temperature, na.rm = TRUE), .groups = "drop")
+
+centered_temperature_max <- temperature_yearly_max %>%
+  mutate(
+    year = year - 2000
+  )
+
+yearly_model_centred_max <- lm(max_temperature ~ year * site, data = centered_temperature_max)
+
+summary(yearly_model_centred_max)
+```
+
+Again, the baselines of the sites seem to differ significantly, but far fewer sites are increasing in temperature faster than Auckland, than those that are decreasig their minimum temperature than Auckland.
+
+Overall, both models indicate that nationally, the average, maximum and minimum tempertatures are largely increasing - becoming warmer.
+
+But instead of inferencing, we can consider the entire country too.
+
+```{r}
+combined_data <- rainfall_data %>%
+  inner_join(temperature_data, by = c("date", "site"))
+
+nz_data <- combined_data %>%
+  group_by(date) %>%
+  summarise(
+    site = "New Zealand",
+    avg_rainfall = mean(rainfall, na.rm = TRUE),
+    avg_temperature = mean(temperature, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+
+annual_nz <- nz_data %>%
+  group_by(year = year(date)) %>%
+  summarise(
+    mean_rainfall = mean(avg_rainfall, na.rm = TRUE),
+    mean_temperature = mean(avg_temperature, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+temp_plot <- ggplot(annual_nz, aes(x = year, y = mean_temperature)) +
+  geom_line(colour = "red") +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  labs(
+    title = "Annual Average Temperature Trend (New Zealand)",
+    x = "Year",
+    y = "Average Temperature (°C)"
+  ) +
+  theme_minimal()
+
+rain_plot <- ggplot(annual_nz, aes(x = year, y = mean_rainfall)) +
+  geom_line(colour = "blue") +
+  geom_smooth(method = "lm", se = FALSE, colour = "black") +
+  labs(
+    title = "Annual Average Rainfall Trend (New Zealand)",
+    x = "Year",
+    y = "Average Rainfall (mm)"
+  ) +
+  theme_minimal()
+
+temp_plot
+rain_plot
+```
+
+We can quite clearly see that average temperature is increasing over time in NZ while the average rainfall is decreasing.
+
+We can use STL decomposition to further investigate this.
+
+```{r}
+ts_data <- nz_data %>%
+  as_tsibble(index = date)
+
+model <- ts_data %>%
+  model(STL(avg_temperature, robust = TRUE))
+
+model %>%
+  components() %>%
+  autoplot()
+
+model <- ts_data %>%
+  model(STL(avg_rainfall, robust = TRUE))
+
+model %>%
+  components() %>%
+  autoplot()
+```
+
+We can see that the average temperature is following a very clear trend over time and has a constant seasonality that lines up with the seasons. 
+
+However, the rainfall trend is much less pronounced and more comparable to a random walk almost, with the seasonal component exhibiting a level of cyclicality that happens to coincide with the El Nino and La Nina southern oscillations.
+
+However, each of the south oscillations brings rain, just to different parts of the country, so the cyclicalty observed is likely due to whichever oscillation brings rain to more of the country.
+
+
+# Interaction of extremes 
+
+At this point, we have largely considered the regional differences and rainfall/temperature trends in isolation. A key part of our brief has been to consider how they interact.
+
+Correlation analysis of these extreme temperatures with extreme rainfalls found remarkably small values, indicating little correlation between them.
+
+When using the quantile threshold of 0.1, we only find 7 extreme heat and extreme dry events. I decided to use 0.1 as a 10% event is sufficiently "weird" from a frequentist perspective, and was the lowest quantile that still contained data.
+
+```{r}
+coldest <- annual_nz %>%
+  filter(mean_temperature <= quantile(annual_nz$mean_temperature, 0.1))
+
+hottest <- annual_nz %>%
+  filter(mean_temperature >= quantile(annual_nz$mean_temperature, 0.9))
+
+driest <- annual_nz %>%
+  filter(mean_rainfall <= quantile(annual_nz$mean_rainfall, 0.1))
+
+wettest <- coldest <- annual_nz %>%
+  filter(mean_rainfall <= quantile(annual_nz$mean_rainfall, 0.9))
+
+hist(wettest$mean_rainfall, breaks= 5)
+hist(driest$mean_rainfall, breaks= 5)
+
+hist(hottest$mean_temperature, breaks= 5)
+hist(coldest$mean_temperature, breaks= 5)
+
+coldest <- coldest %>% mutate(temp_extreme = "cold")
+hottest <- hottest %>% mutate(temp_extreme = "hot")
+
+temp_extremes <- rbind(coldest, hottest)
+
+
+wettest <- wettest %>% mutate(rain_extreme = "wet")
+driest <- driest %>% mutate(rain_extreme = "dry")
+
+rain_extremes <- rbind(wettest, driest)
+
+extremes_combined <- full_join(temp_extremes, rain_extremes, by = c("year"))
+
+co_occurrence <- table(extremes_combined$temp_extreme, extremes_combined$rain_extreme)
+co_occurrence
+
+heatmap_df <- as.data.frame(as.table(co_occurrence))
+
+ggplot(heatmap_df, aes(x = Var2, y = Var1, fill = Freq)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient(low = "white", high = "red") +
+  labs(x = "Rainfall Extreme", y = "Temperature Extreme", fill = "Count") +
+  theme_minimal() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 14))
+```
+
+As seen, the majority of cold weather events are also wet weather events, and none of the hottest/driest events are in common.
+
+We can use a clustering solution to see if any more patterns emerge in the clusters.
+
+```{r}
+heat_extremes <- rbind(hottest, coldest)
+rain_extremes <- rbind(wettest, driest)
+
+rain_extremes <- rain_extremes %>%
+  rename(extremes = rain_extreme)
+
+heat_extremes <- heat_extremes %>%
+  rename(extremes = temp_extreme)
+
+extremes <- rbind(heat_extremes, rain_extremes)
+
+sample <- extremes %>%
+  group_by(extremes) %>%
+  sample_n(7)
+
+distance <- dist(sample[ ,(2: 3)])
+
+ward_cluster <- hclust(distance, method = "ward.D2")
+
+plot(ward_cluster,  labels=sample$extremes)
+```
+
+Largely, we can see that like clusters with like, and that the next closest extreme may as well be random, suggesting that in the Euclidean space used, the values used to cluster between these groups are quite different, and could likely be used for a classification problem.
+
+Lastly, I wanted to see if using canonical correlation analysis on the geographic data could explain any of the temperature or rainfall data, but unfortunately, as shown below, an insufficient level of variation is explained. Although it does appear as though temperature may be related to the geographical variables to some extent, especially geometry Y.
+
+```{r}
+X <- combined_data[, c(5, 6, 8, 9)]
+
+Y <- combined_data[, c(4,11)]
+
+library(vegan)
+
+cca_model <- cca(X, Y, permutation = 100)
+
+cca <- CCorA(Y, X)
+biplot(cca)
+
+cca
+```
+
+# Conclusions
+
+We can quite clearly see that as a whole New Zealand has seen increasing temperatures and decreasingly levels of rainfall for this time period.
+
+We found distinct regional differences in both rainfall and temperature across the overwhelming majority of sites, and that some differ in the long term trend from each other as well.
+
+In our definition of extreme, we found very few hot or dry events, but that there are a lot of cold and wet, events, which are often from the same event.
